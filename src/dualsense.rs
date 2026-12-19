@@ -39,11 +39,14 @@ pub struct DsState {
 }
 
 /// Parse one HID input report. Returns None for reports we don't understand.
-pub fn parse(report: &[u8]) -> Option<DsState> {
+///
+/// `usb` tells us which 0x01 layout to expect: report lengths cannot, because
+/// Windows pads every read to the device's max report size, so a 10-byte
+/// Bluetooth compact report arrives in a 78-byte buffer.
+pub fn parse(report: &[u8], usb: bool) -> Option<DsState> {
     match report.first()? {
-        // USB full layout (64 bytes) or Bluetooth compact layout (10 bytes).
-        0x01 if report.len() >= 11 => Some(parse_full(&report[1..])),
-        0x01 if report.len() >= 10 => Some(parse_bt_compact(&report[1..])),
+        0x01 if usb && report.len() >= 11 => Some(parse_full(&report[1..])),
+        0x01 if !usb && report.len() >= 10 => Some(parse_bt_compact(&report[1..])),
         // Bluetooth extended layout: one extra sequence byte before the data.
         0x31 if report.len() >= 12 => Some(parse_full(&report[2..])),
         _ => None,
@@ -115,14 +118,14 @@ mod tests {
     #[test]
     fn usb_neutral() {
         let r = usb_report(&[128, 128, 128, 128, 0, 0, 0, 0x08, 0, 0]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, true).unwrap();
         assert_eq!(s, DsState { lx: 128, ly: 128, rx: 128, ry: 128, ..DsState::default() });
     }
 
     #[test]
     fn usb_sticks_and_triggers() {
         let r = usb_report(&[0, 255, 10, 200, 0x40, 0xFF, 0, 0x08, 0, 0]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, true).unwrap();
         assert_eq!((s.lx, s.ly, s.rx, s.ry), (0, 255, 10, 200));
         assert_eq!((s.l2, s.r2), (0x40, 0xFF));
     }
@@ -130,7 +133,7 @@ mod tests {
     #[test]
     fn usb_face_buttons() {
         let r = usb_report(&[128, 128, 128, 128, 0, 0, 0, 0xF8, 0, 0]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, true).unwrap();
         assert!(s.square && s.cross && s.circle && s.triangle);
         assert!(!s.dpad_up && !s.dpad_down && !s.dpad_left && !s.dpad_right);
     }
@@ -139,21 +142,32 @@ mod tests {
     fn usb_dpad_diagonal() {
         // Hat value 1 = north-east.
         let r = usb_report(&[128, 128, 128, 128, 0, 0, 0, 0x01, 0, 0]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, true).unwrap();
         assert!(s.dpad_up && s.dpad_right && !s.dpad_down && !s.dpad_left);
     }
 
     #[test]
     fn usb_shoulder_and_system_buttons() {
         let r = usb_report(&[128, 128, 128, 128, 0, 0, 0, 0x08, 0xF3, 0x01]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, true).unwrap();
         assert!(s.l1 && s.r1 && s.create && s.options && s.l3 && s.r3 && s.ps);
     }
 
     #[test]
     fn bt_compact() {
         let r = [0x01u8, 128, 128, 128, 128, 0x28, 0x01, 0x00, 50, 60];
-        let s = parse(&r).unwrap();
+        let s = parse(&r, false).unwrap();
+        assert!(s.cross && s.l1);
+        assert_eq!((s.l2, s.r2), (50, 60));
+    }
+
+    #[test]
+    fn bt_compact_padded_by_windows() {
+        // Windows pads reads to the max report size, so the 10-byte compact
+        // report arrives in a 78-byte buffer. It must still parse as compact.
+        let mut r = vec![0u8; 78];
+        r[..10].copy_from_slice(&[0x01, 128, 128, 128, 128, 0x28, 0x01, 0x00, 50, 60]);
+        let s = parse(&r, false).unwrap();
         assert!(s.cross && s.l1);
         assert_eq!((s.l2, s.r2), (50, 60));
     }
@@ -163,14 +177,14 @@ mod tests {
         let mut r = vec![0u8; 78];
         r[0] = 0x31;
         r[2..12].copy_from_slice(&[128, 128, 128, 128, 0, 0, 0, 0x08, 0x02, 0x01]);
-        let s = parse(&r).unwrap();
+        let s = parse(&r, false).unwrap();
         assert!(s.r1 && s.ps);
     }
 
     #[test]
     fn unknown_report_rejected() {
-        assert_eq!(parse(&[0x05, 1, 2, 3]), None);
-        assert_eq!(parse(&[]), None);
-        assert_eq!(parse(&[0x01, 1, 2]), None);
+        assert_eq!(parse(&[0x05, 1, 2, 3], true), None);
+        assert_eq!(parse(&[], true), None);
+        assert_eq!(parse(&[0x01, 1, 2], true), None);
     }
 }

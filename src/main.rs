@@ -31,12 +31,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buf = [0u8; 128];
     loop {
         // Find the controller, waiting for it if absent (also covers replug).
+        // A controller paired over Bluetooth AND plugged in via USB enumerates
+        // twice; prefer USB, where the Bluetooth interface may sit silent.
         let (device, is_usb) = loop {
             api.refresh_devices()?;
             let found = api
                 .device_list()
-                .find(|d| d.vendor_id() == SONY_VID && DUALSENSE_PIDS.contains(&d.product_id()))
-                .map(|d| (matches!(d.bus_type(), hidapi::BusType::Usb), d.path().to_owned()));
+                .filter(|d| d.vendor_id() == SONY_VID && DUALSENSE_PIDS.contains(&d.product_id()))
+                .map(|d| (matches!(d.bus_type(), hidapi::BusType::Usb), d.path().to_owned()))
+                .max_by_key(|&(is_usb, _)| is_usb);
             match found {
                 // Opening can fail briefly right after a replug; retry.
                 Some((is_usb, path)) => {
@@ -48,6 +51,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             std::thread::sleep(Duration::from_secs(1));
         };
+        if !is_usb {
+            // Reading this feature report switches the controller from the
+            // compact to the full-fidelity extended input report (0x31).
+            let mut calib = [0u8; 64];
+            calib[0] = 0x05;
+            let _ = device.get_feature_report(&mut calib);
+        }
         println!(
             "dsx: DualSense connected ({}) - bridging{}",
             if is_usb { "USB" } else { "Bluetooth" },
@@ -76,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if n == 0 {
                 continue;
             }
-            if let Some(state) = dualsense::parse(&buf[..n]) {
+            if let Some(state) = dualsense::parse(&buf[..n], is_usb) {
                 let r = mapping::map(&state);
                 let gamepad = vigem_client::XGamepad {
                     buttons: vigem_client::XButtons { raw: r.buttons },
